@@ -7,10 +7,12 @@
   "allocation_tab": "Bed Allocation",
   "occupancy_tab": "Room Occupancy",
   "validation_tab": "Allocation Validation",
+  "unallocated_summary_tab": "Unallocated Summary",
+  "venue_occupancy_tab": "Venue Occupancy",
+  "daily_summary_tab": "Daily Summary",
   "input_header_row": 3,
   "service_account_file": "service-account.json",
   "start_date": "2027-01-01",
   "end_date": "2027-01-15",
-  "preserve_existing_allocations": false,
   "stop_on_input_errors": true
 }
