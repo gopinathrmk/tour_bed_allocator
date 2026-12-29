@@ -1,0 +1,830 @@
+#!/usr/bin/env python3
+"""
+Tour Bed Allocation Tool
+Version: 1.2.2
+Requirements document: Tour_Bed_Allocation_Requirements_v1.2.2.docx
+Traceability: Requirement IDs RQ-01 through RQ-24 are mapped to code sections.
+
+Tour Bed Allocation Tool
+-----------------------
+Reads Registered, Adhoc, and Bed Capacity tabs from a read-only input spreadsheet; writes results to a separate output spreadsheet.
+Preserves existing Bed Allocation rows, allocates only missing participant/date
+combinations, and rebuilds Room Occupancy formulas from Bed Allocation.
+
+Python: 3.10+
+Dependencies:
+    pip install gspread google-auth
+
+Authentication:
+    Create a Google Cloud service account, enable Google Sheets API, download
+    its JSON key, and share the spreadsheet with the service-account email.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+from collections import defaultdict
+from datetime import date, datetime
+from pathlib import Path
+from typing import Any
+
+import gspread
+from google.oauth2.service_account import Credentials
+
+SCRIPT_VERSION = "1.2.2"
+
+
+# ---------------------------------------------------------------------------
+# CONFIGURATION — edit these values
+# ---------------------------------------------------------------------------
+
+CONFIG = {
+    # RQ-01 / RQ-02: Separate source and output spreadsheets.
+    # Input spreadsheet: share with service account as Viewer.
+    "input_spreadsheet_id": "11Ag6k7WoOqDGOpCB62-BqGJpIEnICN5XPve6Ojgm8-A",
+
+    # Output spreadsheet: share with service account as Editor.
+    "output_spreadsheet_id": "1vbbC40QhsaWmtHKg_LF-f6DtpP0W7nh7gV0-YQDZsMA",
+
+    # Input tabs in the INPUT spreadsheet
+    "registered_tab": "Registered",
+    "adhoc_tab": "Adhoc",
+    "capacity_tab": "Bed Capacity",
+
+    # Output tabs in the OUTPUT spreadsheet. The tool creates them if absent.
+    "allocation_tab": "Bed Allocation",
+    "occupancy_tab": "Room Occupancy",
+    "validation_tab": "Allocation Validation",
+
+    # Row containing column headers in all three INPUT tabs (1-based).
+    # Rows above this are ignored; data starts on the following row.
+    "input_header_row": 3,
+
+    # Path to the downloaded Google service-account JSON key.
+    "service_account_file": "service-account.json",
+
+    # The tour runs from 1-Jan-2027 through 15-Jan-2027.
+    # The year is used to interpret the date headers.
+    "start_date": "2027-01-01",
+    "end_date": "2027-01-15",
+
+    # Optional: if True, existing allocations are kept and new gaps are filled.
+    # This is the recommended/default behaviour.
+    "preserve_existing_allocations": True,
+
+    # If True, the tool stops before writing if input validation has errors.
+    # Warnings (such as accompanying count != 1) do not stop allocation.
+    "stop_on_input_errors": True,
+}
+
+
+ALLOCATION_HEADERS = [
+    "Allocation ID", "Participant ID", "Source", "SNO", "Name", "Gender",
+    "Participant Category", "Date", "Place", "Venue", "Venue Name",
+    "Room No", "Bed Type", "Allocation Source", "Notes",
+]
+
+OCCUPANCY_HEADERS = [
+    "Date", "Place", "Venue", "Venue Name", "Room No", "Room Gender",
+    "Room Category", "Participant Category", "Bed Capacity",
+    "Floor Capacity", "Cot Used", "Floor Used", "Total Used",
+    "Cot Available", "Floor Available", "Total Available", "Validation",
+]
+
+VALIDATION_HEADERS = [
+    "Severity", "Code", "Date", "Participant ID", "Participant Name",
+    "Room", "Message",
+]
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def norm(value: Any) -> str:
+    """Normalize text for case-insensitive comparisons."""
+    if value is None:
+        return ""
+    return re.sub(r"\s+", " ", str(value).strip()).casefold()
+
+
+def truthy(value: Any) -> bool:
+    return norm(value) in {"true", "yes", "y", "1"}
+
+
+def parse_int(value: Any, default: int = 0) -> int:
+    try:
+        if value is None or str(value).strip() == "":
+            return default
+        return int(float(str(value).strip()))
+    except (TypeError, ValueError):
+        return default
+
+
+def parse_date_header(header: Any, start: date, end: date) -> date | None:
+    """
+    Match date headers returned by Google Sheets, including ISO dates
+    (2027-01-01) and display dates (01-Jan-2027). Legacy day-month headers
+    are also accepted and mapped into the configured tour date range.
+    """
+    text = str(header or "").strip()
+    if not text:
+        return None
+
+    # Google Sheets may return a formatted date header as YYYY-MM-DD.
+    try:
+        candidate = date.fromisoformat(text[:10])
+        return candidate if start <= candidate <= end else None
+    except ValueError:
+        pass
+
+    # Explicit-year display format, e.g. 01-Jan-2027.
+    for fmt in ("%d-%b-%Y", "%d-%B-%Y", "%d/%m/%Y", "%m/%d/%Y"):
+        try:
+            candidate = datetime.strptime(text, fmt).date()
+            return candidate if start <= candidate <= end else None
+        except ValueError:
+            continue
+
+    # Legacy format without a year, e.g. 1-Jan (Fri) or 9-jan (Sat).
+    match = re.match(r"^(\d{1,2})[-\s]([A-Za-z]{3})", text)
+    if not match:
+        return None
+
+    day = int(match.group(1))
+    month_text = match.group(2).title()
+    try:
+        month_num = datetime.strptime(month_text, "%b").month
+    except ValueError:
+        return None
+
+    for year in range(start.year, end.year + 1):
+        try:
+            candidate = date(year, month_num, day)
+        except ValueError:
+            continue
+        if start <= candidate <= end:
+            return candidate
+    return None
+
+
+def cell_value(row: dict[str, Any], *names: str, default: Any = "") -> Any:
+    """Return a value using one of several accepted header spellings."""
+    by_norm = {norm(k): v for k, v in row.items()}
+    for name in names:
+        if norm(name) in by_norm:
+            return by_norm[norm(name)]
+    return default
+
+
+def sheet_records(ws, header_row: int = 1) -> tuple[list[str], list[dict[str, Any]]]:
+    """Read a table whose header is on the configured 1-based row."""
+    if header_row < 1:
+        raise ValueError("header_row must be 1 or greater")
+    values = ws.get_all_values()
+    if len(values) < header_row:
+        return [], []
+    headers = [str(x).strip() for x in values[header_row - 1]]
+    records = []
+    for values_row in values[header_row:]:
+        padded = values_row + [""] * max(0, len(headers) - len(values_row))
+        record = dict(zip(headers, padded))
+        if any(str(v).strip() for v in values_row):
+            records.append(record)
+    return headers, records
+
+
+def ensure_worksheet(spreadsheet, title: str, rows: int = 2000, cols: int = 30):
+    try:
+        return spreadsheet.worksheet(title)
+    except gspread.WorksheetNotFound:
+        return spreadsheet.add_worksheet(title=title, rows=rows, cols=cols)
+
+
+def write_table(ws, headers: list[str], rows: list[list[Any]], clear: bool = True):
+    if clear:
+        ws.clear()
+    payload = [headers] + rows
+    if payload:
+        ws.update(range_name="A1", values=payload, value_input_option="USER_ENTERED")
+    ws.freeze(rows=1)
+    ws.format("1:1", {"textFormat": {"bold": True}, "wrapStrategy": "WRAP"})
+
+
+def date_text(d: date) -> str:
+    return d.strftime("%Y-%m-%d")
+
+
+def parse_existing_date(value: Any, tour_dates: list[date]) -> date | None:
+    """Parse ISO dates and common Google Sheets display formats safely."""
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    candidates = []
+    try:
+        candidates.append(date.fromisoformat(raw[:10]))
+    except ValueError:
+        pass
+    for fmt in (
+        "%m/%d/%Y", "%d/%m/%Y", "%d-%b-%Y", "%d %b %Y",
+        "%b %d, %Y", "%d-%B-%Y", "%d %B %Y",
+    ):
+        try:
+            candidates.append(datetime.strptime(raw, fmt).date())
+        except ValueError:
+            continue
+    allowed = set(tour_dates)
+    for candidate in candidates:
+        if candidate in allowed:
+            return candidate
+    return candidates[0] if candidates else None
+
+
+def get_dates(config: dict[str, Any]) -> list[date]:
+    start = date.fromisoformat(config["start_date"])
+    end = date.fromisoformat(config["end_date"])
+    dates = []
+    current = start
+    while current <= end:
+        dates.append(current)
+        current = date.fromordinal(current.toordinal() + 1)
+    return dates
+
+
+# ---------------------------------------------------------------------------
+# RQ-03 to RQ-10: Read and normalize input tables (read-only).
+# ---------------------------------------------------------------------------
+
+def load_participants(ws, source: str, dates: list[date], validations: list, header_row: int = 1):
+    headers, records = sheet_records(ws, header_row=header_row)
+    if not headers:
+        raise ValueError(f"Input tab '{ws.title}' is empty.")
+
+    date_columns = {}
+    start, end = dates[0], dates[-1]
+    for header in headers:
+        d = parse_date_header(header, start, end)
+        if d:
+            date_columns[d] = header
+
+    missing_dates = [d for d in dates if d not in date_columns]
+    if missing_dates:
+        validations.append([
+            "ERROR", "MISSING_PARTICIPANT_DATE_COLUMN", "", "", "", "",
+            f"{source} tab is missing date columns: "
+            + ", ".join(date_text(d) for d in missing_dates),
+        ])
+
+    participants = []
+    for row_number, row in enumerate(records, start=2):
+        sno = str(cell_value(row, "SNO")).strip()
+        name = str(cell_value(row, "Name")).strip()
+        if not sno and not name:
+            continue
+
+        if not sno:
+            validations.append([
+                "ERROR", "MISSING_SNO", "", "", name, "",
+                f"{source} row {row_number}: SNO is blank.",
+            ])
+            continue
+
+        pid = f"{source}-{sno}"
+        gender_raw = str(cell_value(row, "Gender")).strip()
+        gender = "Male" if norm(gender_raw) == "male" else (
+            "Female" if norm(gender_raw) == "female" else ""
+        )
+        if not gender:
+            validations.append([
+                "ERROR", "INVALID_GENDER", "", pid, name, "",
+                f"Gender must be Male or Female; found '{gender_raw}'.",
+            ])
+
+        accommodation = cell_value(row, "Accommodation", "Accomadation")
+        bed_pref_raw = str(cell_value(row, "Bed Preference")).strip()
+        bed_pref_yes = norm(bed_pref_raw) == "yes"
+        if norm(bed_pref_raw) not in {"yes", "no"}:
+            validations.append([
+                "ERROR", "INVALID_BED_PREFERENCE", "", pid, name, "",
+                f"Bed Preference must be Yes or No; found '{bed_pref_raw}'.",
+            ])
+
+        accompanying = cell_value(
+            row,
+            "Number of people accompanying you",
+            "Number of people accompanying you ",
+        )
+        if parse_int(accompanying, -999) != 1:
+            validations.append([
+                "WARNING", "ACCOMPANYING_COUNT_NOT_ONE", "", pid, name, "",
+                f"Accompanying people value is '{accompanying}', expected 1. "
+                "This count is not added to the allocation.",
+            ])
+
+        needs_by_date = {}
+        for d in dates:
+            header = date_columns.get(d)
+            needs_by_date[d] = truthy(row.get(header, "")) if header else False
+
+        participants.append({
+            "participant_id": pid,
+            "source": source,
+            "sno": sno,
+            "name": name,
+            "gender": gender,
+            "category": source,
+            "accommodation": truthy(accommodation),
+            "bed_preference_yes": bed_pref_yes,
+            "bed_preference_raw": bed_pref_raw,
+            "needs_by_date": needs_by_date,
+        })
+
+    return participants
+
+
+def load_rooms(ws, dates: list[date], validations: list, header_row: int = 1):
+    headers, records = sheet_records(ws, header_row=header_row)
+    if not headers:
+        raise ValueError(f"Input tab '{ws.title}' is empty.")
+
+    date_columns = {}
+    for header in headers:
+        d = parse_date_header(header, dates[0], dates[-1])
+        if d:
+            date_columns[d] = header
+
+    missing_dates = [d for d in dates if d not in date_columns]
+    if missing_dates:
+        validations.append([
+            "ERROR", "MISSING_CAPACITY_DATE_COLUMN", "", "", "", "",
+            "Bed Capacity tab is missing date columns: "
+            + ", ".join(date_text(d) for d in missing_dates),
+        ])
+
+    rooms = []
+    seen = set()
+    for row_number, row in enumerate(records, start=2):
+        room_no = str(cell_value(row, "Room No")).strip()
+        venue = str(cell_value(row, "Venue")).strip()
+        venue_name = str(cell_value(row, "Venue Name")).strip()
+        if not room_no and not venue:
+            continue
+
+        key = (norm(venue), norm(room_no))
+        if key in seen:
+            validations.append([
+                "ERROR", "DUPLICATE_ROOM", "", "", "", room_no,
+                f"Duplicate room key Venue='{venue}', Room No='{room_no}'.",
+            ])
+            continue
+        seen.add(key)
+
+        gender_raw = str(cell_value(row, "Gender", "Room Gender")).strip()
+        gender = "Male" if norm(gender_raw) == "male" else (
+            "Female" if norm(gender_raw) == "female" else ""
+        )
+
+        category_raw = str(cell_value(row, "Category", "Room Category")).strip()
+        category_map = {
+            "registered": "Registered",
+            "adhoc": "Adhoc",
+            "adhoc ": "Adhoc",
+            "both": "Both",
+        }
+        category = category_map.get(norm(category_raw), "")
+
+        bed_capacity = parse_int(cell_value(row, "Bed Capacity"), -1)
+        floor_capacity = parse_int(cell_value(row, "Floor Capacity"), -1)
+        if not venue or not room_no:
+            validations.append([
+                "ERROR", "MISSING_ROOM_ID", "", "", "", room_no,
+                f"Capacity row {row_number}: Venue and Room No are required.",
+            ])
+        if not gender:
+            validations.append([
+                "ERROR", "INVALID_ROOM_GENDER", "", "", "", room_no,
+                f"Room gender must be Male or Female; found '{gender_raw}'.",
+            ])
+        if not category:
+            validations.append([
+                "ERROR", "INVALID_ROOM_CATEGORY", "", "", "", room_no,
+                f"Room category must be Registered, Adhoc or Both; found '{category_raw}'.",
+            ])
+        if bed_capacity < 0 or floor_capacity < 0:
+            validations.append([
+                "ERROR", "INVALID_CAPACITY", "", "", "", room_no,
+                "Bed Capacity and Floor Capacity must be zero or positive numbers.",
+            ])
+
+        availability = {}
+        for d in dates:
+            header = date_columns.get(d)
+            availability[d] = truthy(row.get(header, "")) if header else False
+
+        rooms.append({
+            "place": str(cell_value(row, "Place")).strip(),
+            "venue": venue,
+            "venue_name": venue_name,
+            "room_no": room_no,
+            "gender": gender,
+            "category": category,
+            "bed_capacity": max(0, bed_capacity),
+            "floor_capacity": max(0, floor_capacity),
+            "availability": availability,
+        })
+
+    return rooms
+
+
+# ---------------------------------------------------------------------------
+# RQ-11 to RQ-18: Preserve existing allocations and allocate missing participant-nights.
+# ---------------------------------------------------------------------------
+
+def load_existing_allocations(ws, participants_by_id, rooms_by_key, dates, validations):
+    headers, records = sheet_records(ws)
+    existing_rows = []
+    existing_keys = set()
+    occupancy = defaultdict(lambda: {"Cot": 0, "Floor": 0, "categories": set()})
+
+    if not headers:
+        return existing_rows, existing_keys, occupancy
+
+    for row_number, row in enumerate(records, start=2):
+        pid = str(cell_value(row, "Participant ID")).strip()
+        date_raw = str(cell_value(row, "Date")).strip()
+        d = parse_existing_date(date_raw, dates)
+        if d is None:
+            validations.append([
+                "ERROR", "EXISTING_BAD_DATE", date_raw, pid,
+                str(cell_value(row, "Name")), str(cell_value(row, "Room No")),
+                f"Existing Bed Allocation row {row_number} has an invalid date.",
+            ])
+            existing_rows.append(row)
+            continue
+
+        key = (pid, d)
+        if key in existing_keys:
+            validations.append([
+                "ERROR", "DUPLICATE_PARTICIPANT_DATE", date_text(d), pid,
+                str(cell_value(row, "Name")), str(cell_value(row, "Room No")),
+                "Participant has more than one allocation for this date.",
+            ])
+        existing_keys.add(key)
+
+        bed_type = str(cell_value(row, "Bed Type")).strip().title()
+        venue = str(cell_value(row, "Venue")).strip()
+        room_no = str(cell_value(row, "Room No")).strip()
+        room_key = (norm(venue), norm(room_no))
+        room = rooms_by_key.get(room_key)
+
+        if room and bed_type in {"Cot", "Floor"}:
+            occ_key = (d, room_key)
+            occupancy[occ_key][bed_type] += 1
+            p = participants_by_id.get(pid)
+            if p:
+                occupancy[occ_key]["categories"].add(p["category"])
+            else:
+                cat = str(cell_value(row, "Participant Category")).strip()
+                if cat:
+                    occupancy[occ_key]["categories"].add(cat)
+
+        existing_rows.append(row)
+
+    return existing_rows, existing_keys, occupancy
+
+
+def room_category_compatible(room, participant_category, current_categories):
+    if room["category"] == participant_category:
+        return not current_categories or current_categories == {participant_category}
+    if room["category"] == "Both":
+        # A Both room can host either category, but never mix categories.
+        return not current_categories or current_categories == {participant_category}
+    return False
+
+
+def allocate_one(participant, d, rooms, occupancy, validations):
+    """Allocate one participant-night. Cot-preference Yes is cot-only."""
+    eligible = []
+    for room in rooms:
+        if room["gender"] != participant["gender"]:
+            continue
+        if not room["availability"].get(d, False):
+            continue
+
+        occ_key = (d, (norm(room["venue"]), norm(room["room_no"])))
+        used = occupancy[occ_key]
+        categories = set(used["categories"])
+        if not room_category_compatible(room, participant["category"], categories):
+            continue
+
+        cot_free = room["bed_capacity"] - used["Cot"]
+        floor_free = room["floor_capacity"] - used["Floor"]
+
+        if participant["bed_preference_yes"]:
+            if cot_free > 0:
+                eligible.append((room, "Cot", cot_free, floor_free))
+        else:
+            # No preference: use floor first to preserve scarce cot beds for
+            # participants who explicitly require a cot.
+            if floor_free > 0:
+                eligible.append((room, "Floor", cot_free, floor_free))
+            elif cot_free > 0:
+                eligible.append((room, "Cot", cot_free, floor_free))
+
+    if not eligible:
+        code = "COT_UNAVAILABLE" if participant["bed_preference_yes"] else "NO_CAPACITY"
+        msg = (
+            "No eligible cot bed available (floor mattress is not permitted "
+            "for Bed Preference = Yes)."
+            if participant["bed_preference_yes"]
+            else "No eligible bed or floor-mattress capacity available."
+        )
+        validations.append([
+            "WARNING", code, date_text(d), participant["participant_id"],
+            participant["name"], "", msg,
+        ])
+        return None
+
+    # Prefer already-open compatible rooms to reduce fragmentation. Within
+    # that, choose the room with the most remaining capacity of chosen type.
+    def score(item):
+        room, bed_type, cot_free, floor_free = item
+        occ_key = (d, (norm(room["venue"]), norm(room["room_no"])))
+        used = occupancy[occ_key]
+        occupied = used["Cot"] + used["Floor"]
+        free_of_type = cot_free if bed_type == "Cot" else floor_free
+        return (1 if occupied else 0, free_of_type, room["venue"], room["room_no"])
+
+    room, bed_type, _, _ = sorted(eligible, key=score, reverse=True)[0]
+    occ_key = (d, (norm(room["venue"]), norm(room["room_no"])))
+    occupancy[occ_key][bed_type] += 1
+    occupancy[occ_key]["categories"].add(participant["category"])
+
+    return [
+        f"{participant['participant_id']}|{date_text(d)}",
+        participant["participant_id"],
+        participant["source"],
+        participant["sno"],
+        participant["name"],
+        participant["gender"],
+        participant["category"],
+        date_text(d),
+        room["place"],
+        room["venue"],
+        room["venue_name"],
+        room["room_no"],
+        bed_type,
+        "Python",
+        "",
+    ]
+
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+def main():
+    parser = argparse.ArgumentParser(description="Allocate tour participants to beds.")
+    parser.add_argument(
+        "--full-reallocate",
+        action="store_true",
+        help="Discard existing allocation rows and calculate all assignments again.",
+    )
+    args = parser.parse_args()
+
+    cfg = CONFIG
+    if cfg["input_spreadsheet_id"] == "PASTE_INPUT_SPREADSHEET_ID_HERE":
+        raise SystemExit("Edit CONFIG['input_spreadsheet_id'] before running.")
+    if cfg["output_spreadsheet_id"] == "PASTE_OUTPUT_SPREADSHEET_ID_HERE":
+        raise SystemExit("Edit CONFIG['output_spreadsheet_id'] before running.")
+    if cfg["input_spreadsheet_id"] == cfg["output_spreadsheet_id"]:
+        raise SystemExit(
+            "Input and output spreadsheet IDs must be different. "
+            "This is a safety requirement so the input spreadsheet can be Viewer-only."
+        )
+    if not Path(cfg["service_account_file"]).exists():
+        raise SystemExit(
+            f"Service-account file not found: {cfg['service_account_file']}"
+        )
+
+    dates = get_dates(cfg)
+    validations: list[list[Any]] = []
+
+    scopes = ["https://www.googleapis.com/auth/spreadsheets"]
+    credentials = Credentials.from_service_account_file(
+        cfg["service_account_file"], scopes=scopes
+    )
+    client = gspread.authorize(credentials)
+    # RQ-01: Open the source spreadsheet for reading only.
+    input_spreadsheet = client.open_by_key(cfg["input_spreadsheet_id"])
+
+    # RQ-02: Open the separate destination spreadsheet for output writes.
+    output_spreadsheet = client.open_by_key(cfg["output_spreadsheet_id"])
+
+    registered_ws = input_spreadsheet.worksheet(cfg["registered_tab"])
+    adhoc_ws = input_spreadsheet.worksheet(cfg["adhoc_tab"])
+    capacity_ws = input_spreadsheet.worksheet(cfg["capacity_tab"])
+
+    registered = load_participants(registered_ws, "Registered", dates, validations, config["input_header_row"])
+    adhoc = load_participants(adhoc_ws, "Adhoc", dates, validations, config["input_header_row"])
+    participants = registered + adhoc
+    rooms = load_rooms(capacity_ws, dates, validations, config["input_header_row"])
+
+    participants_by_id = {p["participant_id"]: p for p in participants}
+    rooms_by_key = {
+        (norm(r["venue"]), norm(r["room_no"])): r for r in rooms
+    }
+
+    # Input checks: duplicate participant IDs across a source tab, and invalid
+    # participant/room configuration.
+    if len(participants_by_id) != len(participants):
+        validations.append([
+            "ERROR", "DUPLICATE_PARTICIPANT_ID", "", "", "", "",
+            "Duplicate composite Participant ID found. Check SNO values.",
+        ])
+
+    input_errors = [v for v in validations if v[0] == "ERROR"]
+    if input_errors and cfg["stop_on_input_errors"]:
+        vws = ensure_worksheet(output_spreadsheet, cfg["validation_tab"])
+        write_table(vws, VALIDATION_HEADERS, validations)
+        raise SystemExit(
+            f"Stopped: {len(input_errors)} input error(s). "
+            f"Review the '{cfg['validation_tab']}' tab."
+        )
+
+    allocation_ws = ensure_worksheet(output_spreadsheet, cfg["allocation_tab"])
+    occupancy_ws = ensure_worksheet(output_spreadsheet, cfg["occupancy_tab"])
+    validation_ws = ensure_worksheet(output_spreadsheet, cfg["validation_tab"])
+
+    old_headers, old_records = sheet_records(allocation_ws)
+    preserve = cfg["preserve_existing_allocations"] and not args.full_reallocate
+
+    existing_rows, existing_keys, occupancy = load_existing_allocations(
+        allocation_ws if preserve else EmptyWorksheet(),
+        participants_by_id,
+        rooms_by_key,
+        dates,
+        validations,
+    )
+
+    # Normalize preserved rows to the current output schema. Keep every existing
+    # allocation row exactly as entered, including manual edits.
+    preserved_values = []
+    if preserve and old_records:
+        for row in old_records:
+            preserved_values.append([
+                cell_value(row, "Allocation ID"),
+                cell_value(row, "Participant ID"),
+                cell_value(row, "Source"),
+                cell_value(row, "SNO"),
+                cell_value(row, "Name"),
+                cell_value(row, "Gender"),
+                cell_value(row, "Participant Category"),
+                cell_value(row, "Date"),
+                cell_value(row, "Place"),
+                cell_value(row, "Venue"),
+                cell_value(row, "Venue Name"),
+                cell_value(row, "Room No"),
+                cell_value(row, "Bed Type"),
+                cell_value(row, "Allocation Source", default="Manual"),
+                cell_value(row, "Notes"),
+            ])
+
+    # If full reallocation was requested, start with empty occupancy and keys.
+    if not preserve:
+        existing_keys = set()
+        occupancy = defaultdict(lambda: {"Cot": 0, "Floor": 0, "categories": set()})
+        preserved_values = []
+
+    new_rows = []
+    # Allocate explicit cot requests first for each date, then no-preference
+    # participants. This protects cot capacity for mandatory cot users.
+    for d in dates:
+        daily = [
+            p for p in participants
+            if p["accommodation"] and p["needs_by_date"].get(d, False)
+            and (p["participant_id"], d) not in existing_keys
+            and p["gender"] in {"Male", "Female"}
+            and norm(p["bed_preference_raw"]) in {"yes", "no"}
+        ]
+        daily.sort(key=lambda p: (
+            0 if p["bed_preference_yes"] else 1,
+            p["category"],
+            p["participant_id"],
+        ))
+        for p in daily:
+            row = allocate_one(p, d, rooms, occupancy, validations)
+            if row:
+                new_rows.append(row)
+
+    # Warn when an existing allocation references a participant no longer in
+    # the source tables. Keep the row, because manual/existing assignments are
+    # preserved by design.
+    for row in preserved_values:
+        pid = str(row[1]).strip()
+        if pid and pid not in participants_by_id:
+            validations.append([
+                "WARNING", "PARTICIPANT_NOT_IN_SOURCE", str(row[7]), pid,
+                str(row[4]), str(row[11]),
+                "Existing allocation is preserved, but participant was not found "
+                "in Registered or Adhoc input tabs.",
+            ])
+
+    # Write Bed Allocation. Existing rows are preserved; newly assigned rows
+    # are appended. The output tab is the authoritative editable allocation.
+    final_allocations = preserved_values + new_rows
+    write_table(allocation_ws, ALLOCATION_HEADERS, final_allocations)
+
+    # RQ-19 to RQ-22: Build formula-driven Room Occupancy from Bed Allocation. Formulas read Bed Allocation,
+    # so manual edits in Bed Allocation update occupancy automatically.
+    occupancy_rows = []
+    for d in dates:
+        for room in rooms:
+            occupancy_rows.append([
+                date_text(d),
+                room["place"],
+                room["venue"],
+                room["venue_name"],
+                room["room_no"],
+                room["gender"],
+                room["category"],
+                "",  # Participant Category: formula below
+                room["bed_capacity"],
+                room["floor_capacity"],
+                "", "", "", "", "", "", "",
+            ])
+
+    write_table(occupancy_ws, OCCUPANCY_HEADERS, occupancy_rows)
+
+    # Column letters in Bed Allocation:
+    # G=Participant Category, H=Date, J=Venue, L=Room No, M=Bed Type
+    # Occupancy: A=Date, C=Venue, E=Room No
+    formula_updates = []
+    for row_num in range(2, len(occupancy_rows) + 2):
+        # Actual participant category occupying the room, if any.
+        formula_updates.append({
+            "range": f"H{row_num}",
+            "values": [[
+                f'=IF(COUNTIFS(\'{cfg["allocation_tab"]}\'!$H:$H,$A{row_num},'
+                f'\'{cfg["allocation_tab"]}\'!$J:$J,$C{row_num},'
+                f'\'{cfg["allocation_tab"]}\'!$L:$L,$E{row_num})=0,"",'
+                f'IF(COUNTIFS(\'{cfg["allocation_tab"]}\'!$H:$H,$A{row_num},'
+                f'\'{cfg["allocation_tab"]}\'!$J:$J,$C{row_num},'
+                f'\'{cfg["allocation_tab"]}\'!$L:$L,$E{row_num},'
+                f'\'{cfg["allocation_tab"]}\'!$G:$G,"Registered")>0,'
+                f'"Registered","Adhoc"))'
+            ]]
+        })
+        formula_updates.extend([
+            {"range": f"K{row_num}", "values": [[
+                f'=COUNTIFS(\'{cfg["allocation_tab"]}\'!$H:$H,$A{row_num},'
+                f'\'{cfg["allocation_tab"]}\'!$J:$J,$C{row_num},'
+                f'\'{cfg["allocation_tab"]}\'!$L:$L,$E{row_num},'
+                f'\'{cfg["allocation_tab"]}\'!$M:$M,"Cot")'
+            ]]},
+            {"range": f"L{row_num}", "values": [[
+                f'=COUNTIFS(\'{cfg["allocation_tab"]}\'!$H:$H,$A{row_num},'
+                f'\'{cfg["allocation_tab"]}\'!$J:$J,$C{row_num},'
+                f'\'{cfg["allocation_tab"]}\'!$L:$L,$E{row_num},'
+                f'\'{cfg["allocation_tab"]}\'!$M:$M,"Floor")'
+            ]]},
+            {"range": f"M{row_num}", "values": [[f"=K{row_num}+L{row_num}"]]},
+            {"range": f"N{row_num}", "values": [[f"=I{row_num}-K{row_num}"]]},
+            {"range": f"O{row_num}", "values": [[f"=J{row_num}-L{row_num}"]]},
+            {"range": f"P{row_num}", "values": [[f"=I{row_num}+J{row_num}-M{row_num}"]]},
+            {"range": f"Q{row_num}", "values": [[
+                f'=IF(M{row_num}>I{row_num}+J{row_num},"CAPACITY EXCEEDED",'
+                f'IF(K{row_num}>I{row_num},"COT CAPACITY EXCEEDED",'
+                f'IF(L{row_num}>J{row_num},"FLOOR CAPACITY EXCEEDED","OK")))'
+            ]]},
+        ])
+    if formula_updates:
+        occupancy_ws.batch_update(formula_updates, value_input_option="USER_ENTERED")
+
+    # RQ-23 to RQ-24: Publish validation messages to the output spreadsheet., allocation shortages and
+    # existing allocation warnings discovered during the run.
+    write_table(validation_ws, VALIDATION_HEADERS, validations)
+
+    print(f"Tour Bed Allocation Tool version {SCRIPT_VERSION}")
+    print("Allocation completed.")
+    print(f"Participants read: {len(participants)}")
+    print(f"Rooms read: {len(rooms)}")
+    print(f"Existing allocations preserved: {len(preserved_values)}")
+    print(f"New allocations created: {len(new_rows)}")
+    print(f"Validation messages: {len(validations)}")
+    print(f"Output tabs: {cfg['allocation_tab']}, {cfg['occupancy_tab']}, "
+          f"{cfg['validation_tab']}")
+
+
+class EmptyWorksheet:
+    """Minimal no-data worksheet shim used for full reallocation."""
+    title = "(empty)"
+    def get_all_values(self):
+        return []
+
+
+if __name__ == "__main__":
+    main()

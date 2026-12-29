@@ -1,0 +1,16 @@
+{
+  "input_spreadsheet_id": "11Ag6k7WoOqDGOpCB62-BqGJpIEnICN5XPve6Ojgm8-A",
+  "output_spreadsheet_id": "1vbbC40QhsaWmtHKg_LF-f6DtpP0W7nh7gV0-YQDZsMA",
+  "registered_tab": "Registered",
+  "adhoc_tab": "Adhoc",
+  "capacity_tab": "Bed Capacity",
+  "allocation_tab": "Bed Allocation",
+  "occupancy_tab": "Room Occupancy",
+  "validation_tab": "Allocation Validation",
+  "input_header_row": 3,
+  "service_account_file": "service-account.json",
+  "start_date": "2027-01-01",
+  "end_date": "2027-01-15",
+  "preserve_existing_allocations": false,
+  "stop_on_input_errors": true
+}

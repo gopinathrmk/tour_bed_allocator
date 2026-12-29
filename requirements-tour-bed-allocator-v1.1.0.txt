@@ -1,0 +1,4 @@
+# Tour Bed Allocation Tool v1.1.0
+# Install with: python -m pip install -r requirements-tour-bed-allocator-v1.1.0.txt
+gspread>=6.1,<7
+google-auth>=2.29,<3
